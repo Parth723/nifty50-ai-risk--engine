@@ -1,0 +1,27 @@
+# Python virtual environments & bytecode
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets & local notes
+.env
+.env.local
+Notes.txt
+
+# Local SQLite database & Chroma vector files
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+backend/data/chroma/
+
+# Node / Next.js (for Phase 3)
+node_modules/
+.next/
+out/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
