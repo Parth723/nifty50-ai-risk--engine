@@ -4,10 +4,7 @@ import pandas as pd
 
 from engine.daily_logger import log_daily_event
 from engine.database import get_connection, init_db
-from engine.sandbox_broker import (
-    calculate_cnc_charges,
-    calculate_position_size,
-)
+from engine.sandbox_broker import SandboxBroker
 
 INITIAL_CAPITAL = 500_000.0
 MAX_RISK_PCT = 0.01  # 1% fixed-fractional risk per trade
@@ -18,19 +15,34 @@ RISK_REWARD_RATIO = 2.0
 
 
 def load_candles_df() -> pd.DataFrame:
-    """Loads all stored Nifty 50 daily candles with indicators from SQLite."""
+    """Loads Nifty 50 daily candles from SQLite and computes ATR-14 in memory."""
     conn = get_connection()
     df = pd.read_sql_query(
         """
-        SELECT symbol, date, open, high, low, close, volume, ema_20, ema_50, atr_14
+        SELECT symbol, date, open, high, low, close, volume, ema_20, ema_50
         FROM candles
-        ORDER BY date ASC, symbol ASC;
+        ORDER BY symbol ASC, date ASC;
         """,
         conn,
     )
     conn.close()
-    return df
 
+    if df.empty:
+        return df
+
+    # Compute True Range & 14-day ATR per symbol
+    prev_close = df.groupby("symbol")["close"].shift(1)
+    tr1 = df["high"] - df["low"]
+    tr2 = (df["high"] - prev_close).abs()
+    tr3 = (df["low"] - prev_close).abs()
+    df["true_range"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    df["atr_14"] = (
+        df.groupby("symbol")["true_range"]
+        .transform(lambda s: s.rolling(window=14, min_periods=14).mean())
+    )
+    df = df.drop(columns=["true_range"])
+
+    return df.sort_values(["date", "symbol"]).reset_index(drop=True)
 
 def reset_simulation_tables() -> None:
     """Clears prior simulation rows so strategy.py can be re-run idempotently."""
@@ -43,7 +55,7 @@ def reset_simulation_tables() -> None:
 
 def run_simulation() -> dict[str, float | int | bool]:
     """
-    Runs a chronological 2-year Nifty 50 CNC paper-trading simulation:
+    Runs a chronological 2-year Nifty 50 CNC paper-trading simulation using SandboxBroker:
     - Entry: Bullish pullback (close > ema_50, low <= ema_20, close >= ema_20)
     - Stop-Loss: entry_price - 1.5 * ATR(14)
     - Target: entry_price + 2.0 * (entry_price - stop_loss)
@@ -59,10 +71,10 @@ def run_simulation() -> dict[str, float | int | bool]:
             "No candles found in SQLite. Run `python -m providers.yfinance_loader` first."
         )
 
+    broker = SandboxBroker(initial_capital=INITIAL_CAPITAL)
     all_dates = sorted(df["date"].unique())
     grouped_by_date = {dt: group for dt, group in df.groupby("date")}
 
-    cash = INITIAL_CAPITAL
     consecutive_losses = 0
     locked_out = False
     open_trades: list[dict] = []
@@ -94,33 +106,39 @@ def run_simulation() -> dict[str, float | int | bool]:
             stop_loss = float(trade["stop_loss"])
             target_price = float(trade["target_price"])
 
-            exit_price: float | None = None
+            trigger_price: float | None = None
             exit_reason: str | None = None
 
             if low <= stop_loss:
-                exit_price = stop_loss
+                trigger_price = stop_loss
                 exit_reason = "STOP_LOSS"
             elif high >= target_price:
-                exit_price = target_price
+                trigger_price = target_price
                 exit_reason = "TARGET"
 
-            if exit_price is not None and exit_reason is not None:
+            if trigger_price is not None and exit_reason is not None:
                 qty = int(trade["quantity"])
                 entry_price = float(trade["entry_price"])
                 entry_fees = float(trade["fees_paid"])
 
-                exit_turnover = exit_price * qty
-                exit_fees = calculate_cnc_charges(exit_turnover, side="SELL")
-                gross_pnl = (exit_price - entry_price) * qty
-                net_pnl = gross_pnl - entry_fees
-                combined_fees = entry_fees + exit_fees
+                filled_exit, net_pnl = broker.execute_sell(
+                    entry_price=entry_price,
+                    exit_price=trigger_price,
+                    quantity=qty,
+                )
 
-                cash += exit_turnover - exit_fees
-                total_net_pnl += gross_pnl - combined_fees
-                total_fees_paid += exit_fees
+                buy_value = entry_price * qty
+                sell_value = filled_exit * qty
+                round_trip_fees = broker.compute_delivery_charges(
+                    buy_value=buy_value, sell_value=sell_value
+                )
+                sell_side_fees = round(round_trip_fees - entry_fees, 2)
+
+                total_net_pnl += net_pnl
+                total_fees_paid += sell_side_fees
                 closed_trades_count += 1
 
-                if (gross_pnl - combined_fees) > 0:
+                if net_pnl > 0:
                     winning_trades_count += 1
                     consecutive_losses = 0
                 else:
@@ -137,9 +155,9 @@ def run_simulation() -> dict[str, float | int | bool]:
                         """,
                         (
                             current_date,
-                            round(exit_price, 2),
-                            round(combined_fees, 2),
-                            round(gross_pnl - combined_fees, 2),
+                            round(filled_exit, 2),
+                            round(round_trip_fees, 2),
+                            round(net_pnl, 2),
                             trade["id"],
                         ),
                     )
@@ -149,10 +167,10 @@ def run_simulation() -> dict[str, float | int | bool]:
                     "POSITION_EXIT",
                     {
                         "symbol": symbol,
-                        "exit_price": round(float(exit_price), 2),
+                        "exit_price": round(float(filled_exit), 2),
                         "exit_reason": exit_reason,
-                        "net_pnl": round(float(gross_pnl - combined_fees), 2),
-                        "fees_paid": round(float(exit_fees), 2),
+                        "net_pnl": round(float(net_pnl), 2),
+                        "fees_paid": round(float(sell_side_fees), 2),
                         "consecutive_losses": int(consecutive_losses),
                     },
                 )
@@ -240,9 +258,9 @@ def run_simulation() -> dict[str, float | int | bool]:
                 )
                 continue
 
-            # Calculate 1% fixed-fractional CNC position size
-            qty = calculate_position_size(
-                capital=cash,
+            # Calculate 1% fixed-fractional CNC position size via SandboxBroker
+            qty = broker.calculate_position_size(
+                capital=broker.cash,
                 entry_price=entry_price,
                 stop_loss=stop_loss,
                 risk_pct=MAX_RISK_PCT,
@@ -250,14 +268,12 @@ def run_simulation() -> dict[str, float | int | bool]:
             if qty <= 0:
                 continue
 
-            entry_turnover = entry_price * qty
-            fees = calculate_cnc_charges(entry_turnover, side="BUY")
-            total_cost = entry_turnover + fees
-            if total_cost > cash:
+            try:
+                fill = broker.execute_buy(limit_price=entry_price, quantity=qty)
+            except ValueError:
                 continue
 
-            cash -= total_cost
-            total_fees_paid += fees
+            total_fees_paid += fill.fees
             trades_opened_today += 1
 
             with conn:
@@ -271,11 +287,11 @@ def run_simulation() -> dict[str, float | int | bool]:
                     (
                         symbol,
                         current_date,
-                        round(entry_price, 2),
+                        round(fill.filled_price, 2),
                         round(stop_loss, 2),
                         round(target_price, 2),
-                        int(qty),
-                        round(fees, 2),
+                        int(fill.quantity),
+                        round(fill.fees, 2),
                         0.0,
                     ),
                 )
@@ -285,11 +301,11 @@ def run_simulation() -> dict[str, float | int | bool]:
                 {
                     "id": trade_id,
                     "symbol": symbol,
-                    "entry_price": entry_price,
+                    "entry_price": fill.filled_price,
                     "stop_loss": stop_loss,
                     "target_price": target_price,
-                    "quantity": qty,
-                    "fees_paid": fees,
+                    "quantity": fill.quantity,
+                    "fees_paid": fill.fees,
                 }
             )
 
@@ -298,11 +314,11 @@ def run_simulation() -> dict[str, float | int | bool]:
                 "ORDER_EXECUTED",
                 {
                     "symbol": symbol,
-                    "entry_price": round(float(entry_price), 2),
+                    "entry_price": round(float(fill.filled_price), 2),
                     "stop_loss": round(float(stop_loss), 2),
                     "target_price": round(float(target_price), 2),
-                    "quantity": int(qty),
-                    "fees_paid": round(float(fees), 2),
+                    "quantity": int(fill.quantity),
+                    "fees_paid": round(float(fill.fees), 2),
                 },
             )
 
@@ -313,23 +329,23 @@ def run_simulation() -> dict[str, float | int | bool]:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO daily_state (
-                    date, capital, consecutive_losses, locked_out, trades_taken
+                    date, capital, consecutive_losses, is_locked_out, trades_taken_today
                 ) VALUES (?, ?, ?, ?, ?);
                 """,
                 (
                     current_date,
-                    round(cash, 2),
+                    round(broker.cash, 2),
                     int(consecutive_losses),
                     int(locked_out),
                     int(trades_opened_today),
                 ),
             )
-
+            
         log_daily_event(
             current_date,
             "EOD_SUMMARY",
             {
-                "cash": round(float(cash), 2),
+                "cash": round(float(broker.cash), 2),
                 "open_positions": len(open_trades),
                 "consecutive_losses": int(consecutive_losses),
                 "locked_out": bool(locked_out),
@@ -346,7 +362,7 @@ def run_simulation() -> dict[str, float | int | bool]:
 
     return {
         "initial_capital": round(INITIAL_CAPITAL, 2),
-        "final_cash": round(cash, 2),
+        "final_cash": round(broker.cash, 2),
         "closed_trades": closed_trades_count,
         "win_rate_pct": win_rate_pct,
         "total_net_pnl": round(total_net_pnl, 2),
