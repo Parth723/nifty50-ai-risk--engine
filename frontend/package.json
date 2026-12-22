@@ -9,8 +9,10 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "chart.js": "^4.6.3",
     "next": "16.5.3",
     "react": "19.3.1",
+    "react-chartjs-2": "^6.0.2",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
