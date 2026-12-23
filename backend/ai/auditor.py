@@ -20,6 +20,15 @@ load_dotenv()
 
 CANDIDATE_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
+BANNED_ADVISORY_TERMS: tuple[str, ...] = (
+    "buy",
+    "sell",
+    "hold",
+    "guaranteed",
+    "sure shot",
+    "100% reversal",
+)
+
 
 class TradeAuditReport(BaseModel):
     status: Literal["PASS", "VIOLATION"]
@@ -75,6 +84,7 @@ def _extract_ground_truth_numbers(payload: dict) -> set[float]:
     _walk(payload)
     return numbers
 
+
 def verify_numeric_grounding(text: str, ground_truth: dict) -> list[str]:
     """Flags any decimal or large number in LLM prose not present in SQL tool payloads."""
     allowed = _extract_ground_truth_numbers(ground_truth)
@@ -91,7 +101,18 @@ def verify_numeric_grounding(text: str, ground_truth: dict) -> list[str]:
 
     return ungrounded
 
-def run_post_market_audit() -> tuple[TradeAuditReport, list[str]]:
+
+def verify_compliance_language(text: str) -> list[str]:
+    """Flags prohibited advisory/promissory phrases in LLM-generated audit text."""
+    flagged: list[str] = []
+    for term in BANNED_ADVISORY_TERMS:
+        pattern = r"\b" + re.escape(term) + r"\b"
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            flagged.append(term)
+    return flagged
+
+
+def run_post_market_audit() -> tuple[TradeAuditReport, list[str], list[str]]:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError(
@@ -110,7 +131,10 @@ def run_post_market_audit() -> tuple[TradeAuditReport, list[str]]:
     prompt = (
         "You are a deterministic financial risk auditor for a Nifty 50 CNC paper-trading engine. "
         "Generate a structured post-market audit using ONLY the verified SQL tool payloads below. "
-        "Do not invent metrics or round numbers differently than provided.\n\n"
+        "Do not invent metrics or round numbers differently than provided. "
+        "COMPLIANCE RULES: Never use the words 'buy', 'sell', 'hold', 'guaranteed', 'sure shot', "
+        "or '100% reversal'. Use neutral, conditional phrasing (e.g., 'long entry', 'exit', "
+        "'setup becomes active if', 'not financial advice').\n\n"
         f"{json.dumps(ground_truth, indent=2)}"
     )
 
@@ -145,9 +169,15 @@ def run_post_market_audit() -> tuple[TradeAuditReport, list[str]]:
     report = TradeAuditReport.model_validate_json(response.text)
 
     text_to_check = " ".join(
-        [report.executive_summary, *report.key_findings, *report.violations_detected]
+        [
+            report.executive_summary,
+            *report.key_findings,
+            *report.violations_detected,
+            report.recommended_next_action,
+        ]
     )
     ungrounded = verify_numeric_grounding(text_to_check, ground_truth)
+    flagged_phrases = verify_compliance_language(text_to_check)
 
     usage = getattr(response, "usage_metadata", None)
     prompt_tokens = getattr(usage, "prompt_token_count", None)
@@ -174,13 +204,16 @@ def run_post_market_audit() -> tuple[TradeAuditReport, list[str]]:
             ),
         )
     conn.close()
-    return report, ungrounded
+    return report, ungrounded, flagged_phrases
 
 
 if __name__ == "__main__":
-    audit_report, flagged_numbers = run_post_market_audit()
+    audit_report, flagged_numbers, flagged_terms = run_post_market_audit()
     print("\n=== Post-Market AI Risk Audit Report ===")
     print(audit_report.model_dump_json(indent=2))
     print(f"\nGrounding passed: {len(flagged_numbers) == 0}")
     if flagged_numbers:
         print(f"Flagged ungrounded numbers: {flagged_numbers}")
+    print(f"Compliance passed: {len(flagged_terms) == 0}")
+    if flagged_terms:
+        print(f"Flagged advisory phrases: {flagged_terms}")

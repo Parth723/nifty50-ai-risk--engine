@@ -39,11 +39,13 @@ def read_audits(limit: int = Query(20, ge=1, le=100)) -> list[AuditRecord]:
 @router.post("/run", response_model=AuditRunResponse)
 def trigger_audit() -> AuditRunResponse:
     try:
-        report, flagged_numbers = run_post_market_audit()
+        report, flagged_numbers, flagged_phrases = run_post_market_audit()
         return AuditRunResponse(
             report=report,
             grounding_passed=len(flagged_numbers) == 0,
             flagged_numbers=flagged_numbers,
+            compliance_passed=len(flagged_phrases) == 0,
+            flagged_phrases=flagged_phrases,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc

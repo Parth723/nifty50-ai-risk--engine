@@ -85,6 +85,8 @@ class AuditRunResponse(BaseModel):
     report: TradeAuditReport
     grounding_passed: bool
     flagged_numbers: list[str]
+    compliance_passed: bool
+    flagged_phrases: list[str]
 
 
 class SimulationDiff(BaseModel):
