@@ -109,6 +109,8 @@ export interface AuditRunResponse {
   report: AuditReport;
   grounding_passed: boolean;
   flagged_numbers: string[];
+  compliance_passed: boolean;
+  flagged_phrases: string[];
 }
 
 export type ReceiptBanner =

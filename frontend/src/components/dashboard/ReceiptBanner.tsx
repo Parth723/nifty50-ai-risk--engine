@@ -92,6 +92,15 @@ export function ReceiptBanner({ receipt, onDismiss }: ReceiptBannerProps) {
               }
               tone={receipt.data.grounding_passed ? "pos" : "neg"}
             />
+            <StatChip
+              label="Compliance Policy"
+              value={
+                receipt.data.compliance_passed
+                  ? "Passed (neutral language)"
+                  : `${receipt.data.flagged_phrases.length} flagged: ${receipt.data.flagged_phrases.join(", ")}`
+              }
+              tone={receipt.data.compliance_passed ? "pos" : "neg"}
+            />
           </div>
         )}
       </div>

@@ -37,15 +37,15 @@ export default function DashboardPage() {
   const p = summary?.portfolio;
   const rules = config?.rules;
   const liveState = config?.latest_state;
-  const initialCapital = rules?.initial_capital ?? 500_000;
+  const initialCapital = rules?.initial_capital ?? 100_000;
   const returnPct =
     p && initialCapital > 0
       ? ((p.final_cash - initialCapital) / initialCapital) * 100
       : null;
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 p-5 md:p-8 lg:p-10">
-      <div className="max-w-7xl mx-auto space-y-6">
+    <main className="min-h-screen bg-slate-950 text-slate-100 p-5 md:p-8">
+      <div className="max-w-6xl mx-auto space-y-5">
         <ControlHeader
           refreshingData={refreshingData}
           runningSim={runningSim}
@@ -70,8 +70,6 @@ export default function DashboardPage() {
           violations={summary?.violations}
         />
 
-        {rules && <GuardrailsStrip rules={rules} />}
-
         {receipt && (
           <ReceiptBanner receipt={receipt} onDismiss={dismissReceipt} />
         )}
@@ -93,23 +91,23 @@ export default function DashboardPage() {
           </div>
         )}
 
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
           <KpiCard
-            label="Net P&L"
+            label="Net P&L (Closed)"
             value={p ? formatSignedInr(p.total_net_pnl) : loading ? "..." : "—"}
             sub={
               p
-                ? `Fees paid: ₹${p.total_fees_paid.toLocaleString("en-IN")}`
+                ? `After ₹${p.total_fees_paid.toLocaleString("en-IN")} taxes & fees`
                 : undefined
             }
             tone={p ? (p.total_net_pnl >= 0 ? "pos" : "neg") : "neutral"}
           />
           <KpiCard
-            label="Final Cash"
+            label="Account Equity"
             value={p ? inr.format(p.final_cash) : loading ? "..." : "—"}
             sub={
               returnPct !== null
-                ? `${returnPct >= 0 ? "+" : ""}${returnPct.toFixed(2)}% vs ₹${(initialCapital / 100_000).toFixed(0)}L base`
+                ? `${returnPct >= 0 ? "+" : ""}${returnPct.toFixed(2)}% (cash + open positions)`
                 : undefined
             }
           />
@@ -118,20 +116,22 @@ export default function DashboardPage() {
             value={p ? `${p.win_rate_pct}%` : loading ? "..." : "—"}
             sub={
               p
-                ? `${p.winning_trades} wins / ${p.closed_trades} closed`
+                ? `${p.winning_trades} winners of ${p.closed_trades} closed`
                 : undefined
             }
           />
           <KpiCard
-            label="Shadow Signals Blocked"
+            label="Signals Blocked"
             value={
               p ? String(p.blocked_shadow_signals) : loading ? "..." : "—"
             }
-            sub="Intercepted during circuit-breaker lockout"
+            sub="Skipped by daily cap or lockout"
           />
         </section>
 
         <EquityCurveChart data={dailyState} initialCapital={initialCapital} />
+
+        {rules && <GuardrailsStrip rules={rules} />}
 
         <AuditPanel audit={audits[0]} />
 
@@ -141,6 +141,12 @@ export default function DashboardPage() {
           portfolio={p}
           onTabChange={handleTabChange}
         />
+
+        <footer className="border-t border-slate-800/80 pt-4 text-center text-[11px] text-slate-500">
+          Project X · Paper-trading simulation and grounded AI summaries based
+          solely on historical OHLCV data. Educational use only — not financial
+          advice.
+        </footer>
       </div>
     </main>
   );

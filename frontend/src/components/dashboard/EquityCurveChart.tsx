@@ -35,7 +35,7 @@ interface EquityCurveChartProps {
 
 export function EquityCurveChart({
   data,
-  initialCapital = 500_000,
+  initialCapital = 100_000,
 }: EquityCurveChartProps) {
   const stats = useMemo(() => {
     if (data.length === 0) return null;
