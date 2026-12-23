@@ -42,7 +42,7 @@ nifty50-ai-risk--engine/
 ## Enforced Risk Guardrails (`backend/engine/strategy.py`)
 
 - **Execution Mode:** Zero-leverage CNC delivery only
-- **Initial Capital:** ₹500,000
+- **Initial Capital:** ₹100,000
 - **Risk per Trade:** 1% fixed-fractional (`MAX_RISK_PCT = 0.01`)
 - **Stop-Loss:** `1.5 × ATR(14)` (`ATR_STOP_MULTIPLIER = 1.5`)
 - **Reward / Risk Floor:** `2.0R` (`RISK_REWARD_RATIO = 2.0`)

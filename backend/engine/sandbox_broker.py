@@ -16,7 +16,7 @@ class SandboxBroker:
     and Indian statutory taxes (STT, Stamp Duty, Exchange/SEBI fees, GST).
     """
 
-    def __init__(self, initial_capital: float = 500_000.0, slippage_pct: float = 0.0005):
+    def __init__(self, initial_capital: float = 100_000.0, slippage_pct: float = 0.0005):
         self.cash = initial_capital
         self.slippage_pct = slippage_pct
 

@@ -5,11 +5,13 @@ import pandas as pd
 from engine.daily_logger import log_daily_event
 from engine.database import get_connection, init_db
 from engine.sandbox_broker import SandboxBroker
+from engine.scoring import evaluate_setup
 
-INITIAL_CAPITAL = 500_000.0
+INITIAL_CAPITAL = 100_000.0
 MAX_RISK_PCT = 0.01  # 1% fixed-fractional risk per trade
 MAX_TRADES_PER_DAY = 1
 MAX_CONSECUTIVE_LOSSES = 3
+LOCKOUT_COOLDOWN_DAYS = 3  # Trading days before circuit breaker resets
 ATR_STOP_MULTIPLIER = 1.5
 RISK_REWARD_RATIO = 2.0
 
@@ -44,6 +46,7 @@ def load_candles_df() -> pd.DataFrame:
 
     return df.sort_values(["date", "symbol"]).reset_index(drop=True)
 
+
 def reset_simulation_tables() -> None:
     """Clears prior simulation rows so strategy.py can be re-run idempotently."""
     conn = get_connection()
@@ -55,12 +58,14 @@ def reset_simulation_tables() -> None:
 
 def run_simulation() -> dict[str, float | int | bool]:
     """
-    Runs a chronological 2-year Nifty 50 CNC paper-trading simulation using SandboxBroker:
+    Runs a chronological Nifty 50 CNC paper-trading simulation using SandboxBroker:
     - Entry: Bullish pullback (close > ema_50, low <= ema_20, close >= ema_20)
+    - Ranking: Scores all same-day candidates via engine.scoring.evaluate_setup()
+      and picks the highest-ranked setup instead of alphabetical order.
     - Stop-Loss: entry_price - 1.5 * ATR(14)
-    - Target: entry_price + 2.0 * (entry_price - stop_loss)
-    - Guardrails: max 1 trade/day, conservative stop-before-target check,
-      3-consecutive-loss circuit breaker with BLOCKED_SHADOW logging.
+    - Target 1: entry_price + 2.0 * (entry_price - stop_loss)
+    - Equity: Daily mark-to-market equity (cash + open positions at close)
+    - Circuit breaker: 3 consecutive losses -> 3-trading-day lockout with BLOCKED_SHADOW logging.
     """
     init_db()
     reset_simulation_tables()
@@ -74,10 +79,16 @@ def run_simulation() -> dict[str, float | int | bool]:
     broker = SandboxBroker(initial_capital=INITIAL_CAPITAL)
     all_dates = sorted(df["date"].unique())
     grouped_by_date = {dt: group for dt, group in df.groupby("date")}
+    history_by_symbol = {
+        sym: grp.sort_values("date").reset_index(drop=True)
+        for sym, grp in df.groupby("symbol")
+    }
 
     consecutive_losses = 0
     locked_out = False
+    lockout_days_remaining = 0
     open_trades: list[dict] = []
+    latest_close: dict[str, float] = {}
     closed_trades_count = 0
     winning_trades_count = 0
     total_net_pnl = 0.0
@@ -89,6 +100,25 @@ def run_simulation() -> dict[str, float | int | bool]:
     for current_date in all_dates:
         day_rows = grouped_by_date[current_date]
         day_map = {row["symbol"]: row for _, row in day_rows.iterrows()}
+
+        # Track latest close per symbol for mark-to-market equity valuation
+        for sym, row in day_map.items():
+            latest_close[str(sym)] = float(row["close"])
+
+        # ------------------------------------------------------------------
+        # 0. Advance Circuit-Breaker Cooldown (if active)
+        # ------------------------------------------------------------------
+        if locked_out:
+            lockout_days_remaining -= 1
+            if lockout_days_remaining <= 0:
+                locked_out = False
+                consecutive_losses = 0
+                lockout_days_remaining = 0
+                log_daily_event(
+                    current_date,
+                    "LOCKOUT_RELEASED",
+                    {"reason": f"Completed {LOCKOUT_COOLDOWN_DAYS}-day cooldown"},
+                )
 
         # ------------------------------------------------------------------
         # 1. Manage Open Positions (Conservative Stop-Before-Target Check)
@@ -143,8 +173,9 @@ def run_simulation() -> dict[str, float | int | bool]:
                     consecutive_losses = 0
                 else:
                     consecutive_losses += 1
-                    if consecutive_losses >= MAX_CONSECUTIVE_LOSSES:
+                    if consecutive_losses >= MAX_CONSECUTIVE_LOSSES and not locked_out:
                         locked_out = True
+                        lockout_days_remaining = LOCKOUT_COOLDOWN_DAYS
 
                 with conn:
                     conn.execute(
@@ -180,15 +211,19 @@ def run_simulation() -> dict[str, float | int | bool]:
         open_trades = still_open
 
         # ------------------------------------------------------------------
-        # 2. Scan for New 20-EMA / 50-EMA Pullback Setups
+        # 2. Collect, Score, and Rank Same-Day Pullback Candidates
         # ------------------------------------------------------------------
-        trades_opened_today = 0
+        candidates: list[dict] = []
+        open_symbols = {t["symbol"] for t in open_trades}
 
         for _, row in day_rows.iterrows():
             if pd.isna(row["ema_20"]) or pd.isna(row["ema_50"]) or pd.isna(row["atr_14"]):
                 continue
 
             symbol = str(row["symbol"])
+            if symbol in open_symbols:
+                continue
+
             close = float(row["close"])
             low = float(row["low"])
             ema_20 = float(row["ema_20"])
@@ -198,13 +233,8 @@ def run_simulation() -> dict[str, float | int | bool]:
             if atr_14 <= 0:
                 continue
 
-            # Pullback entry condition in an established uptrend
             is_setup = (close > ema_50) and (low <= ema_20) and (close >= ema_20)
             if not is_setup:
-                continue
-
-            # Skip if already holding this symbol
-            if any(t["symbol"] == symbol for t in open_trades):
                 continue
 
             entry_price = close
@@ -215,7 +245,47 @@ def run_simulation() -> dict[str, float | int | bool]:
 
             target_price = entry_price + (RISK_REWARD_RATIO * risk_per_share)
 
-            # Check hard guardrails (circuit breaker / daily trade cap)
+            # Strictly slice history up to current_date (zero look-ahead bias)
+            sym_hist = history_by_symbol[symbol]
+            hist_slice = sym_hist[sym_hist["date"] <= current_date]
+            evaluation = evaluate_setup(
+                hist_slice,
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                min_rr=RISK_REWARD_RATIO,
+            )
+
+            candidates.append(
+                {
+                    "symbol": symbol,
+                    "entry_price": entry_price,
+                    "stop_loss": stop_loss,
+                    "target_price": target_price,
+                    "evaluation": evaluation,
+                }
+            )
+
+        # Rank strongest setup first instead of alphabetical symbol order
+        candidates.sort(
+            key=lambda c: (
+                -c["evaluation"].score,
+                -c["evaluation"].gates_passed,
+                c["symbol"],
+            )
+        )
+
+        # ------------------------------------------------------------------
+        # 3. Execute Best-Ranked Candidate & Shadow-Log Blocked Setups
+        # ------------------------------------------------------------------
+        trades_opened_today = 0
+
+        for cand in candidates:
+            symbol = cand["symbol"]
+            entry_price = cand["entry_price"]
+            stop_loss = cand["stop_loss"]
+            target_price = cand["target_price"]
+            ev = cand["evaluation"]
+
             block_reason: str | None = None
             if locked_out:
                 block_reason = "3_LOSS_LOCKOUT"
@@ -229,8 +299,9 @@ def run_simulation() -> dict[str, float | int | bool]:
                         """
                         INSERT INTO trades (
                             symbol, signal_date, entry_price, stop_loss, target_price,
-                            quantity, fees_paid, net_pnl, status, block_reason
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BLOCKED_SHADOW', ?);
+                            quantity, fees_paid, net_pnl, status, block_reason,
+                            setup_score, gates_passed, candle_pattern, target_2
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BLOCKED_SHADOW', ?, ?, ?, ?, ?);
                         """,
                         (
                             symbol,
@@ -242,6 +313,10 @@ def run_simulation() -> dict[str, float | int | bool]:
                             0.0,
                             0.0,
                             block_reason,
+                            ev.score,
+                            ev.gates_passed,
+                            ev.candle_signal.pattern,
+                            ev.target_2,
                         ),
                     )
 
@@ -254,11 +329,13 @@ def run_simulation() -> dict[str, float | int | bool]:
                         "stop_loss": round(float(stop_loss), 2),
                         "target_price": round(float(target_price), 2),
                         "block_reason": block_reason,
+                        "setup_score": ev.score,
+                        "gates_passed": ev.gates_passed,
+                        "candle_pattern": ev.candle_signal.pattern,
                     },
                 )
                 continue
 
-            # Calculate 1% fixed-fractional CNC position size via SandboxBroker
             qty = broker.calculate_position_size(
                 capital=broker.cash,
                 entry_price=entry_price,
@@ -281,8 +358,9 @@ def run_simulation() -> dict[str, float | int | bool]:
                     """
                     INSERT INTO trades (
                         symbol, signal_date, entry_price, stop_loss, target_price,
-                        quantity, fees_paid, net_pnl, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN');
+                        quantity, fees_paid, net_pnl, status,
+                        setup_score, gates_passed, candle_pattern, target_2
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?);
                     """,
                     (
                         symbol,
@@ -293,6 +371,10 @@ def run_simulation() -> dict[str, float | int | bool]:
                         int(fill.quantity),
                         round(fill.fees, 2),
                         0.0,
+                        ev.score,
+                        ev.gates_passed,
+                        ev.candle_signal.pattern,
+                        ev.target_2,
                     ),
                 )
                 trade_id = cursor.lastrowid
@@ -319,32 +401,43 @@ def run_simulation() -> dict[str, float | int | bool]:
                     "target_price": round(float(target_price), 2),
                     "quantity": int(fill.quantity),
                     "fees_paid": round(float(fill.fees), 2),
+                    "setup_score": ev.score,
+                    "gates_passed": ev.gates_passed,
+                    "candle_pattern": ev.candle_signal.pattern,
                 },
             )
 
         # ------------------------------------------------------------------
-        # 3. Persist End-of-Day Account State & Daily JSONL Summary
+        # 4. Persist Mark-to-Market Equity & End-of-Day Account State
         # ------------------------------------------------------------------
+        open_market_value = sum(
+            int(t["quantity"]) * latest_close.get(t["symbol"], float(t["entry_price"]))
+            for t in open_trades
+        )
+        total_equity = broker.cash + open_market_value
+
         with conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO daily_state (
-                    date, capital, consecutive_losses, is_locked_out, trades_taken_today
-                ) VALUES (?, ?, ?, ?, ?);
+                    date, capital, cash, consecutive_losses, is_locked_out, trades_taken_today
+                ) VALUES (?, ?, ?, ?, ?, ?);
                 """,
                 (
                     current_date,
+                    round(total_equity, 2),
                     round(broker.cash, 2),
                     int(consecutive_losses),
                     int(locked_out),
                     int(trades_opened_today),
                 ),
             )
-            
+
         log_daily_event(
             current_date,
             "EOD_SUMMARY",
             {
+                "equity": round(float(total_equity), 2),
                 "cash": round(float(broker.cash), 2),
                 "open_positions": len(open_trades),
                 "consecutive_losses": int(consecutive_losses),
@@ -354,6 +447,12 @@ def run_simulation() -> dict[str, float | int | bool]:
 
     conn.close()
 
+    open_market_value = sum(
+        int(t["quantity"]) * latest_close.get(t["symbol"], float(t["entry_price"]))
+        for t in open_trades
+    )
+    final_equity = broker.cash + open_market_value
+
     win_rate_pct = (
         round((winning_trades_count / closed_trades_count) * 100, 1)
         if closed_trades_count > 0
@@ -362,7 +461,7 @@ def run_simulation() -> dict[str, float | int | bool]:
 
     return {
         "initial_capital": round(INITIAL_CAPITAL, 2),
-        "final_cash": round(broker.cash, 2),
+        "final_cash": round(final_equity, 2),
         "closed_trades": closed_trades_count,
         "win_rate_pct": win_rate_pct,
         "total_net_pnl": round(total_net_pnl, 2),

@@ -15,6 +15,25 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+def _add_column_if_missing(
+    conn: sqlite3.Connection, table: str, column: str, definition: str
+) -> None:
+    existing = {
+        row["name"] for row in conn.execute(f"PRAGMA table_info({table});").fetchall()
+    }
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition};")
+
+
+def _migrate_schema(conn: sqlite3.Connection) -> None:
+    """Idempotent additive migrations so existing SQLite databases upgrade cleanly."""
+    _add_column_if_missing(conn, "trades", "setup_score", "REAL")
+    _add_column_if_missing(conn, "trades", "gates_passed", "INTEGER")
+    _add_column_if_missing(conn, "trades", "candle_pattern", "TEXT")
+    _add_column_if_missing(conn, "trades", "target_2", "REAL")
+    _add_column_if_missing(conn, "daily_state", "cash", "REAL")
+
+
 def init_db() -> None:
     """Creates all deterministic engine and AI observability tables."""
     conn = get_connection()
@@ -50,15 +69,20 @@ def init_db() -> None:
                 fees_paid REAL DEFAULT 0.0,
                 net_pnl REAL DEFAULT 0.0,
                 status TEXT NOT NULL CHECK(status IN ('OPEN', 'CLOSED', 'BLOCKED_SHADOW')),
-                block_reason TEXT
+                block_reason TEXT,
+                setup_score REAL,
+                gates_passed INTEGER,
+                candle_pattern TEXT,
+                target_2 REAL
             );
         """)
 
-        # 3. Daily account state & 3-day losing streak circuit breaker
+        # 3. Daily account state & circuit breaker (capital stores mark-to-market equity)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS daily_state (
                 date TEXT PRIMARY KEY,
                 capital REAL NOT NULL,
+                cash REAL,
                 consecutive_losses INTEGER NOT NULL DEFAULT 0,
                 is_locked_out INTEGER NOT NULL DEFAULT 0,
                 trades_taken_today INTEGER NOT NULL DEFAULT 0
@@ -79,6 +103,8 @@ def init_db() -> None:
                 raw_json TEXT NOT NULL
             );
         """)
+
+        _migrate_schema(conn)
     conn.close()
 
 
